@@ -1,0 +1,48 @@
+diff --git a/src/mp/mp_bridge.cpp b/src/mp/mp_bridge.cpp
+--- a/src/mp/mp_bridge.cpp
++++ b/src/mp/mp_bridge.cpp
+@@ -671,6 +671,12 @@ void RestoreAndTeleportLocalPlayer(uint8_t* base, const netcore::Vec3& pos, floa
+     LOGR("mp_bridge: local player respawned at (%.1f, %.1f, %.1f)", pos.x, pos.y, pos.z);
+ }
+ 
++bool IsCoopSession() {
++    return (g_role == Role::Host && g_host_session && g_host_session->rules().game_mode == netcore::GameMode::Coop) ||
++           (g_role == Role::Client && g_client_session &&
++            g_client_session->game_mode() == static_cast<uint8_t>(netcore::GameMode::Coop));
++}
++
+ // Vincula automaticamente um ator livre do pool (kPool -> kAliveList) ao slot remoto na fase.
+ void EnsureRemoteActorForSlot(uint8_t* base, uint8_t slot) {
+     if (!base || slot >= netcore::kMaxPlayers || !black::IsInLevel(base)) return;
+@@ -762,11 +768,7 @@ void AcquireOrQueueRemoteActor(uint8_t* base, uint8_t slot) {
+         return;
+     }
+ 
+-    const bool is_coop =
+-        (g_role == Role::Host && g_host_session && g_host_session->rules().game_mode == netcore::GameMode::Coop) ||
+-        (g_role == Role::Client && g_client_session &&
+-         g_client_session->game_mode() == static_cast<uint8_t>(netcore::GameMode::Coop));
+-    if (!is_coop) {
++    if (!IsCoopSession()) {
+         EnsureRemoteActorForSlot(base, slot);
+     }
+ }
+@@ -2406,14 +2408,16 @@ void CompleteRemoteActorSpawn(uint8_t* guest_base, uint8_t slot, uint32_t ai_con
+         g_remote_dedicated_failed[slot] = true;
+         LOGR("mp_bridge: dedicated spawn returned null/uncommitted for slot %u; using pool fallback",
+              static_cast<unsigned>(slot));
+-        EnsureRemoteActorForSlot(guest_base, slot);
++        // Co-op: o fallback do pool sequestraria um inimigo da missao.
++        if (!IsCoopSession()) EnsureRemoteActorForSlot(guest_base, slot);
+         return;
+     }
+ 
+     const uint32_t actor_va = black::R32(guest_base, ai_controller_va + black::kControlChar);
+     if (!actor_va || !IsGuestCommitted(actor_va, 0x3C0u)) {
+         g_remote_dedicated_failed[slot] = true;
+-        EnsureRemoteActorForSlot(guest_base, slot);
++        // Co-op: o fallback do pool sequestraria um inimigo da missao.
++        if (!IsCoopSession()) EnsureRemoteActorForSlot(guest_base, slot);
+         return;
+     }
+ 
