@@ -886,6 +886,30 @@ void test_p3a_blast_weapon_mask_and_coop_ff() {
     CHECK(c1.local_loadout().last_result == static_cast<uint8_t>(LoadoutResult::Ok));
     CHECK(c1.local_loadout().primary_weapon == 7);
 
+    // Quando a fase remove a Glock (0) da máscara deixando apenas DC3 Elite (1) e AK-47 (7),
+    // os slots ocupados devem sanitizar owned_secondary e weapon de 0 para 1 e rejeitar compra de 0.
+    const uint32_t mask_no_glock = (1u << 1) | (1u << 7);
+    host.set_level_context(0, mask_no_glock);
+    host.tick();
+    c1.poll();
+    CHECK(host.slot_loadout_state(0).secondary_weapon == 1);
+    CHECK(host.slots()[0].weapon == 1);
+    CHECK(c1.local_loadout().secondary_weapon == 1);
+    CHECK(c1.available_weapon_mask() == mask_no_glock);
+    CHECK(c1.send_loadout_request(LoadoutRequest{.primary_weapon = 7, .secondary_weapon = 0, .tactical_flags = 0}));
+    host.tick();
+    c1.poll();
+    CHECK(c1.local_loadout().last_result == static_cast<uint8_t>(LoadoutResult::InvalidItem));
+
+    // Restaura máscara original para os checks seguintes
+    host.set_level_context(4, mask);
+    host.tick();
+    c1.poll();
+    CHECK(c1.send_loadout_request(LoadoutRequest{.primary_weapon = 7, .secondary_weapon = 0, .tactical_flags = 0}));
+    host.tick();
+    c1.poll();
+    CHECK(c1.local_loadout().last_result == static_cast<uint8_t>(LoadoutResult::Ok));
+
     // Atualizar posição próxima do host/cliente e validar BlastEvent fora do raio vs dentro do raio
     PlayerState ps0{};
     ps0.sequence = 1;

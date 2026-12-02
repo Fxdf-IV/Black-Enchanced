@@ -28,11 +28,22 @@ void broadcast_msg(ITransport& t, const Message& m) {
     }
 }
 
-uint8_t default_secondary_id(const RulesConfig& rules) {
+uint8_t default_secondary_id(const RulesConfig& rules, uint32_t available_mask = 0xFFFFFFFFu) {
+    auto is_avail = [&](uint8_t id) {
+        return id >= 32u || (available_mask & (1u << id)) != 0u;
+    };
     for (const auto& w : rules.weapons) {
-        if (w.slot == WeaponSlot::Secondary && w.price == 0) return w.id;
+        if (w.slot == WeaponSlot::Secondary && is_avail(w.id) && w.price == 0) return w.id;
     }
-    return rules.find_weapon(0) ? 0 : kNoWeapon;
+    uint8_t best_id = kNoWeapon;
+    uint16_t best_price = 0xFFFFu;
+    for (const auto& w : rules.weapons) {
+        if (w.slot == WeaponSlot::Secondary && is_avail(w.id) && w.price < best_price) {
+            best_price = w.price;
+            best_id = w.id;
+        }
+    }
+    return best_id;
 }
 
 }  // namespace
@@ -329,6 +340,31 @@ void HostSession::set_level_context(uint8_t arena_id, uint32_t available_weapon_
     if (active_arena_id_ == arena_id && available_weapon_mask_ == clean_mask) return;
     active_arena_id_ = arena_id;
     available_weapon_mask_ = clean_mask;
+    auto is_allowed = [&](uint8_t wid) {
+        return wid == kNoWeapon || wid >= 32u || (clean_mask & (1u << wid)) != 0u;
+    };
+    const uint8_t fallback_sec = default_secondary_id(rules_, clean_mask);
+    for (auto& s : slots_) {
+        if (!s.occupied) continue;
+        bool changed = false;
+        if (!is_allowed(s.owned_primary)) {
+            s.owned_primary = kNoWeapon;
+            changed = true;
+        }
+        if (!is_allowed(s.owned_secondary)) {
+            s.owned_secondary = fallback_sec;
+            changed = true;
+        }
+        if (!is_allowed(s.weapon)) {
+            s.weapon = (s.owned_primary != kNoWeapon)
+                           ? s.owned_primary
+                           : ((s.owned_secondary != kNoWeapon) ? s.owned_secondary : 0u);
+            changed = true;
+        }
+        if (changed) {
+            broadcast_msg(transport_, build_loadout_state(s, LoadoutResult::Ok));
+        }
+    }
     if (phase_ == MatchPhase::Running) {
         broadcast_msg(transport_, MatchStart{
                                       .start_tick = match_start_tick_,
@@ -487,7 +523,7 @@ bool HostSession::apply_damage_internal(uint8_t attacker_id, uint8_t victim_id, 
         // é preservado durante a rodada e só pode ser trocado entre rodadas (GDD §5.1).
         if (!is_ta) {
             target.owned_primary = kNoWeapon;
-            target.owned_secondary = default_secondary_id(rules_);
+            target.owned_secondary = default_secondary_id(rules_, available_weapon_mask_);
             target.tactical_flags = 0;
             if (target.owned_secondary != kNoWeapon) {
                 target.weapon = target.owned_secondary;
@@ -1024,7 +1060,7 @@ void HostSession::init_slot_loadout(HostPlayerSlot& slot) {
     slot.credits = rules_.fixed_budget_mode ? rules_.max_credits
                                             : std::min(rules_.starting_credits, rules_.max_credits);
     slot.owned_primary = kNoWeapon;
-    slot.owned_secondary = default_secondary_id(rules_);
+    slot.owned_secondary = default_secondary_id(rules_, available_weapon_mask_);
     slot.tactical_flags = 0;
     slot.last_loadout_result = static_cast<uint8_t>(LoadoutResult::Ok);
     slot.spawn_tick = tick_;

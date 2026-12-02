@@ -19,14 +19,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "app/app.h"
 #include "common/pc_input.h"
 #include "core/log.h"
 #include "game/black_addrs.h"
+#include "kernel/disc.h"
 #include "kernel/memory.h"
 #ifndef __EMSCRIPTEN__
 #include "mp/mp_udp.h"
@@ -321,6 +324,36 @@ void DecodeRadix40Tag(uint32_t lo, uint32_t hi, char out_buf[13]) {
     out_buf[out_i] = '\0';
 }
 
+bool HasLevelFpGunAsset(const uint8_t* base, const char* tag) {
+    if (!base || !tag || !tag[0]) return false;
+    const uint32_t world = IsGuestCommitted(black::kWorld, 4) ? black::R32(base, black::kWorld) : 0u;
+    if (!world || !IsGuestCommitted(world + black::kWorldLevel, 4)) return true;
+    const uint8_t lvl = black::R8(base, world + black::kWorldLevel);
+
+    char rel[96];
+    std::snprintf(rel, sizeof(rel), "Levels\\Level_%02u\\fpguns\\%s.db", static_cast<unsigned>(lvl), tag);
+    if (const kernel::Disc* disc = kernel::MountedDisc()) {
+        const auto* e = disc->Find(rel);
+        return e != nullptr && !e->dir;
+    }
+
+    char lvl_dir[16];
+    std::snprintf(lvl_dir, sizeof(lvl_dir), "Level_%02u", static_cast<unsigned>(lvl));
+    const std::filesystem::path fpguns_dir = app::ExeDir() / "Levels" / lvl_dir / "fpguns";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(fpguns_dir, ec)) return true;
+
+    std::string want = std::string(tag) + ".db";
+    for (char& ch : want) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    for (const auto& entry : std::filesystem::directory_iterator(fpguns_dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string name = entry.path().filename().string();
+        for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (name == want) return true;
+    }
+    return false;
+}
+
 uint32_t ComputeLoadedCatalogMapping(const uint8_t* base,
                                      uint8_t out_cat_to_eng[16],
                                      uint8_t out_eng_to_cat[32],
@@ -349,15 +382,17 @@ uint32_t ComputeLoadedCatalogMapping(const uint8_t* base,
         DecodeRadix40Tag(lo, hi, tag);
         for (int c = 0; c < 16; ++c) {
             if (out_cat_to_eng[c] == 0xFFu && std::strcmp(tag, kCatalogNativeTags[c]) == 0) {
-                out_cat_to_eng[c] = static_cast<uint8_t>(i);
-                out_eng_to_cat[i] = static_cast<uint8_t>(c);
-                mask |= (1u << c);
+                if (HasLevelFpGunAsset(base, tag)) {
+                    out_cat_to_eng[c] = static_cast<uint8_t>(i);
+                    out_eng_to_cat[i] = static_cast<uint8_t>(c);
+                    mask |= (1u << c);
+                }
                 break;
             }
         }
     }
-    // Se BG1_M16 (8) faltar mas BG1_BNS existir na tabela, vincula apenas como reserva M16A2.
-    if (out_cat_to_eng[8] == 0xFFu) {
+    // Se BG1_M16 (8) faltar mas BG1_BNS existir na tabela e em disco, vincula apenas como reserva M16A2.
+    if (out_cat_to_eng[8] == 0xFFu && HasLevelFpGunAsset(base, "BG1_BNS")) {
         for (uint32_t i = 0; i < limit; ++i) {
             const uint32_t d = arr + i * 32u;
             char tag[13];
@@ -671,6 +706,12 @@ void RestoreAndTeleportLocalPlayer(uint8_t* base, const netcore::Vec3& pos, floa
     LOGR("mp_bridge: local player respawned at (%.1f, %.1f, %.1f)", pos.x, pos.y, pos.z);
 }
 
+bool IsCoopSession() {
+    return (g_role == Role::Host && g_host_session && g_host_session->rules().game_mode == netcore::GameMode::Coop) ||
+           (g_role == Role::Client && g_client_session &&
+            g_client_session->game_mode() == static_cast<uint8_t>(netcore::GameMode::Coop));
+}
+
 // Vincula automaticamente um ator livre do pool (kPool -> kAliveList) ao slot remoto na fase.
 void EnsureRemoteActorForSlot(uint8_t* base, uint8_t slot) {
     if (!base || slot >= netcore::kMaxPlayers || !black::IsInLevel(base)) return;
@@ -762,11 +803,7 @@ void AcquireOrQueueRemoteActor(uint8_t* base, uint8_t slot) {
         return;
     }
 
-    const bool is_coop =
-        (g_role == Role::Host && g_host_session && g_host_session->rules().game_mode == netcore::GameMode::Coop) ||
-        (g_role == Role::Client && g_client_session &&
-         g_client_session->game_mode() == static_cast<uint8_t>(netcore::GameMode::Coop));
-    if (!is_coop) {
+    if (!IsCoopSession()) {
         EnsureRemoteActorForSlot(base, slot);
     }
 }
@@ -1773,7 +1810,22 @@ void OnPreFrame(uint8_t* guest_base) {
         auto is_avail = [&](uint8_t wid) {
             return wid < 32u && (avail_mask & (1u << wid)) != 0;
         };
-        if (sec != netcore::kNoWeapon && !is_avail(sec)) sec = 0;
+        auto pick_best_secondary = [&](bool free_only) -> uint8_t {
+            uint8_t best_id = netcore::kNoWeapon;
+            uint32_t best_price = UINT32_MAX;
+            for (const auto& w : ta_rules.weapons) {
+                if (w.slot != netcore::WeaponSlot::Secondary || !is_avail(w.id)) continue;
+                if (free_only && w.price != 0u) continue;
+                if (w.price < best_price) {
+                    best_price = w.price;
+                    best_id = w.id;
+                }
+            }
+            return best_id;
+        };
+        if (sec != netcore::kNoWeapon && !is_avail(sec)) {
+            sec = pick_best_secondary(false);
+        }
         if (prim == netcore::kNoWeapon || !is_avail(prim)) {
             prim = netcore::kNoWeapon;
             for (const auto& w : ta_rules.weapons) {
@@ -1793,7 +1845,7 @@ void OnPreFrame(uint8_t* guest_base) {
         };
         if (kit_cost(prim, sec, tact) > ta_rules.max_credits) tact &= static_cast<uint8_t>(~netcore::kLoadoutTactical);
         if (kit_cost(prim, sec, tact) > ta_rules.max_credits) tact &= static_cast<uint8_t>(~netcore::kLoadoutArmor);
-        if (kit_cost(prim, sec, tact) > ta_rules.max_credits) sec = 0;
+        if (kit_cost(prim, sec, tact) > ta_rules.max_credits) sec = pick_best_secondary(true);
         if (prim != netcore::kNoWeapon) {
             (void)BuyLoadout(prim, sec, tact);
         }
@@ -1971,11 +2023,15 @@ void OnPreFrame(uint8_t* guest_base) {
                     g_prematch_team_applied = true;
                 }
             }
-            if (g_prematch_configured && !g_prematch_kit_applied &&
+            if (in_level && g_prematch_configured && !g_prematch_kit_applied &&
                 g_client_session->game_mode() == static_cast<uint8_t>(netcore::GameMode::TerritorialAssault)) {
                 const auto& opt_ta = g_client_session->latest_territorial_state();
-                if (opt_ta.has_value() && opt_ta->match_state == 1u) {
-                    apply_prematch_kit(g_client_session->available_weapon_mask());
+                uint8_t c2e[16]{};
+                uint8_t e2c[32]{};
+                uint32_t def_cnt = 0;
+                const uint32_t local_mask = ComputeLoadedCatalogMapping(guest_base, c2e, e2c, &def_cnt);
+                if (def_cnt > 0 && opt_ta.has_value() && opt_ta->match_state == 1u) {
+                    apply_prematch_kit(g_client_session->available_weapon_mask() & local_mask);
                     g_prematch_kit_applied = true;
                 }
             }
@@ -2406,14 +2462,16 @@ void CompleteRemoteActorSpawn(uint8_t* guest_base, uint8_t slot, uint32_t ai_con
         g_remote_dedicated_failed[slot] = true;
         LOGR("mp_bridge: dedicated spawn returned null/uncommitted for slot %u; using pool fallback",
              static_cast<unsigned>(slot));
-        EnsureRemoteActorForSlot(guest_base, slot);
+        // Co-op: o fallback do pool sequestraria um inimigo da missao.
+        if (!IsCoopSession()) EnsureRemoteActorForSlot(guest_base, slot);
         return;
     }
 
     const uint32_t actor_va = black::R32(guest_base, ai_controller_va + black::kControlChar);
     if (!actor_va || !IsGuestCommitted(actor_va, 0x3C0u)) {
         g_remote_dedicated_failed[slot] = true;
-        EnsureRemoteActorForSlot(guest_base, slot);
+        // Co-op: o fallback do pool sequestraria um inimigo da missao.
+        if (!IsCoopSession()) EnsureRemoteActorForSlot(guest_base, slot);
         return;
     }
 

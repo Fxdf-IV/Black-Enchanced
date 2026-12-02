@@ -29,6 +29,21 @@ class EnhancedWebHandler(SimpleHTTPRequestHandler):
     data_dir: Path | None = None
     wasm_dir: Path | None = None
     cdn_url: str = ""
+    friends: bool = False
+
+    def assets_allowed(self) -> bool:
+        """No modo --friends, os arquivos do jogo só saem para o próprio PC.
+
+        Pedidos que passam por um túnel chegam de 127.0.0.1, então o endereço do cliente não serve:
+        vale o cabeçalho Host e a ausência dos cabeçalhos de proxy.
+        """
+        if not self.friends:
+            return True
+        if self.headers.get("Cf-Connecting-Ip") or self.headers.get("X-Forwarded-For"):
+            return False
+        host = self.headers.get("Host", "").strip().lower()
+        name = host[: host.find("]") + 1] if host.startswith("[") else host.split(":", 1)[0]
+        return name in ("127.0.0.1", "localhost", "[::1]")
 
     def end_headers(self) -> None:
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
@@ -63,7 +78,8 @@ class EnhancedWebHandler(SimpleHTTPRequestHandler):
             and (self.wasm_dir / "black_enhanced.wasm").is_file()
         )
 
-        if self.data_dir and self.data_dir.is_dir():
+        allowed = self.assets_allowed()
+        if allowed and self.data_dir and self.data_dir.is_dir():
             xbe_path = self.data_dir / "default.xbe"
             if xbe_path.is_file() and xbe_path.stat().st_size > REAL_XBE_MIN_BYTES:
                 has_real_xbe = True
@@ -90,7 +106,7 @@ class EnhancedWebHandler(SimpleHTTPRequestHandler):
             "total_bytes": total_bytes,
             "file_count": len(files_info),
             "files": files_info if available else [],
-            "cdn_url": self.cdn_url,
+            "cdn_url": self.cdn_url if allowed else "",
             "recompiler": {
                 "sdk": "TGP482/XboxXBERecomp",
                 "title_id": "0x45410083",
@@ -134,6 +150,9 @@ class EnhancedWebHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(chunk)
 
     def handle_game_asset(self) -> None:
+        if not self.assets_allowed():
+            self.send_error(403, "Use your own copy of the game")
+            return
         if not self.data_dir or not self.data_dir.is_dir():
             self.send_error(404, "Data directory not configured")
             return
@@ -192,6 +211,11 @@ def main() -> int:
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     parser.add_argument("--data", type=str, default="", help="Path to BLACK game folder (default: assets/ if populated)")
     parser.add_argument("--cdn-url", type=str, default="", help="Remote CDN URL hosting assets bundle (Cloudflare R2 / S3)")
+    parser.add_argument(
+        "--friends",
+        action="store_true",
+        help="Serve game files only to this PC; remote players pick their own copy in the browser",
+    )
     args = parser.parse_args()
 
     port = args.port_pos if args.port_pos is not None else args.port
@@ -217,6 +241,7 @@ def main() -> int:
     EnhancedWebHandler.data_dir = data_dir_path
     EnhancedWebHandler.wasm_dir = repo_root / "out" / "web"
     EnhancedWebHandler.cdn_url = args.cdn_url
+    EnhancedWebHandler.friends = args.friends
 
     handler = partial(EnhancedWebHandler, directory=str(web_dir))
     if os.name == "nt":
@@ -225,6 +250,8 @@ def main() -> int:
     print(f"[serve_web] Servindo {web_dir} em http://{args.host}:{port} (COOP/COEP ativos)")
     if data_dir_path and data_dir_path.is_dir():
         print(f"[serve_web] Servindo streaming de assets do jogo a partir de: {data_dir_path}")
+    if args.friends:
+        print("[serve_web] Modo amigos: arquivos do jogo só para este PC; cada amigo escolhe a própria cópia.")
     if args.cdn_url:
         print(f"[serve_web] CDN remota configurada: {args.cdn_url}")
 

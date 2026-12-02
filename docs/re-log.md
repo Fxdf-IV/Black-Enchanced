@@ -159,3 +159,18 @@ As funções abaixo tiveram existência, assinatura e/ou execução conferidas d
   * `FrontEnd* = *(uint32_t*)0x002D199C` (`kFrontEnd`).
   * Gravar `[Game + 0x2020C] = internal_level_id`, `[Game + 0x2020D] = 1` (dificuldade), `[Game + 0x2020E] = 1` (unidade inicial), `[FE + 0x3880] = Game + 0x20F78`, `[FE + 0x3884] = 1`, `[FE + 0x3888] = 1` faz o próprio tick do FrontEnd (`0x001244AC`) encerrar o FrontEnd de forma limpa e invocar `sub_0020DCA0(Game, Game + 0x20F78)`.
   * **Confiança:** **Média** — confirmado em `generated/game/x86_recomp.{29,30,31,52,53,55}.cpp`, no binário `assets/default.xbe` (`0x00288648`) e em execução real no navegador WebGPU (Host entrou diretamente em `02 · Treneska Border Crossing`, `internal_level_id = 1`, sem nenhum clique no menu do Xbox).
+
+### Falha de abertura de arquivo e tela de erro de disco (leitura estática, 02/12/2026)
+* `sub_000C5860` (abertura): no caminho síncrono chama `sub_000C56D0` (`EAX` = objeto de arquivo, caminho em `+0x38`). Se o retorno for diferente de zero, chama o callback `[[obj+0x148]+0x128]`; nos logs de P1 o retorno do callback (`0x000C5911`) aparece em `sub_0020B6D0` -> `sub_0020A100`.
+* `sub_000C56D0` retorna o erro classificado por `sub_000C2040` (`2`, `5`, `3`, `0` ou o código original). O `ret=0x00000002` visto em `DISC-DIAG(20A100)` é o `edi` empilhado por `sub_0020B6D0`, ou seja, o código de erro.
+* Gancho de registro `DISC-DIAG(0C56D0)` adicionado em `src/game/hooks.cpp`.
+* **Confiança:** **Baixa** até o gancho registrar o caminho em execução real (leitura de `generated/game/x86_recomp.{21,55}.cpp`, sem Ghidra).
+
+### Armas sem modelo de primeira pessoa na fase e P1 Parte B ao vivo (02/12/2026)
+* A tabela `WeaponDef[]` é global (17 definições na `Level_00`), mas cada fase traz só parte dos arquivos em `Levels\Level_XX\fpguns`. A `Level_00` não tem, entre outros, `bg1_gk1` (Glock, secundária padrão do multiplayer) nem `bg1_mp1` (MP5).
+* O catálogo passou a considerar a presença do `.db` na fase (`HasLevelFpGunAsset`, `src/mp/mp_bridge.cpp`) e o host troca secundárias ausentes (`libs/netcore`). Máscara observada na `Level_00`: `0xB7A2`.
+* Execução real no navegador embutido (WebGPU, `tools/serve_web.py`, 2 abas, Territorial Assault, missão 01): host e cliente em fase, `RODADA 1`, AK-47 + DC3 Elite, atores remotos dedicados, sem tela de erro de disco por mais de 80 s a ~22 FPS.
+* **Confiança:** **Alta** para a máscara por fase; **Média** para a causa da tela de erro de disco (o erro sumiu com o filtro, mas o caminho que falhava não chegou a ser registrado em execução).
+* Rede web: o envio de pacotes dependia de `requestAnimationFrame`, parado na aba não exibida (0 quadros em 3 s medidos, com o jogo rodando), e o cliente ficava em "ENTRANDO". `web/app.js` agora envia por um `Worker` temporizado; reteste com o cliente em segundo plano entrou na partida.
+* O lobby web marca como N/D as armas que a missão escolhida não carrega (verificado nas missões 01, 02, 04, 06 e 07 do seletor).
+* **Em aberto:** os dois jogadores permanecem no ponto inicial da campanha. A rodada começa durante a cutscene, o evento de respawn é ignorado no cliente e o host só se teleporta após morrer; na `Level_00` a inicialização achou só 2 pontos, e objetivos/spawns de defesa são estimados à frente do início. Não testados nesta sessão: movimento, tiro, dano, captura e fases além da `Level_00`.

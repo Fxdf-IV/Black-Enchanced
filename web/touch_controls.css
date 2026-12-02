@@ -42,15 +42,15 @@
   padding: 0 10px;
   border-radius: 28px;
   border: 2px solid rgba(255,255,255,0.45);
-  background: rgba(20, 22, 30, 0.55);
+  background: rgba(15, 17, 19, 0.6);
   color: #fff;
-  font: 700 11px/1 var(--font-mono, monospace);
+  font: 700 12px/1 var(--font-display, sans-serif);
   letter-spacing: 0.04em;
   -webkit-tap-highlight-color: transparent;
   backdrop-filter: blur(2px);
 }
 .tc-btn.tc-down { background: rgba(255,255,255,0.35); transform: scale(0.94); }
-.tc-btn.tc-on { background: rgba(255, 170, 0, 0.45); border-color: #ffaa00; }
+.tc-btn.tc-on { background: rgba(240, 180, 60, 0.45); border-color: #f0b43c; }
 
 /* Combate: direita = tiro/ações, esquerda = utilitários */
 .tc-right {
@@ -59,7 +59,7 @@
   grid-template-areas: ". ads fire" "crouch jump fire" "reload . fire";
   align-items: center; justify-items: end;
 }
-.tc-fire { grid-area: fire; width: 96px; height: 96px; border-radius: 50%; background: rgba(220, 50, 40, 0.5); border-color: #ff6a5a; font-size: 13px; }
+.tc-fire { grid-area: fire; width: 96px; height: 96px; border-radius: 50%; background: rgba(194, 54, 43, 0.55); border-color: #e0584b; font-size: 14px; }
 .tc-ads { grid-area: ads; }
 .tc-jump { grid-area: jump; }
 .tc-crouch { grid-area: crouch; }
@@ -91,7 +91,7 @@
   grid-template-columns: repeat(2, auto);
   align-items: center;
 }
-.tc-a { background: rgba(40, 170, 90, 0.5); } .tc-b { background: rgba(200, 60, 60, 0.5); }
+.tc-a { background: rgba(111, 191, 115, 0.45); } .tc-b { background: rgba(194, 54, 43, 0.5); }
 .tc-start, .tc-skipall { grid-column: 1 / -1; border-radius: 14px; }
 
 /* Jogando em aparelho de toque: o jogo ocupa a tela toda */

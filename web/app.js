@@ -104,6 +104,49 @@ const BLACK_MAPS = [
   { index: 7, internalId: 8, name: "Spetriniv (Final)" },
 ];
 
+// Nome nativo (BG1_*) de cada arma do catálogo, na ordem dos ids.
+const WEAPON_VIEWMODEL_TAGS = ["gk1", "pst", "mgn", "mp1", "sm3", "smg", "p90", "ak1", "m16", "asr", "shg", "rm1", "hvy", "snr", "grl", "rpg"];
+
+// Armas que a missão realmente carrega (modelos em Levels/Level_XX/fpguns). Devolve null quando a lista de
+// arquivos não permite saber (ISO ou VFS ainda não montado): nesse caso o motor decide depois de carregar a fase.
+function missionWeaponIds(mapIndex) {
+  const level = String(BLACK_MAPS[Number(mapIndex) & 7].internalId).padStart(2, "0");
+  const re = new RegExp(`(?:^|/)levels/level_${level}/fpguns/bg1_([a-z0-9]+)\\.db$`, "i");
+  const found = new Set();
+  for (const entry of engine.vfs?.entries || []) {
+    const m = re.exec(String(entry.path || ""));
+    if (m) found.add(m[1].toLowerCase());
+  }
+  if (found.size === 0) return null;
+  if (found.has("bns")) found.add("m16"); // mesma reserva usada pelo motor
+  return new Set(WEAPON_VIEWMODEL_TAGS.flatMap((tag, id) => (found.has(tag) ? [id] : [])));
+}
+
+// Ajusta o kit do lobby à missão sem perder a escolha do jogador (wantPrimary/wantSecondary/wantTactical):
+// arma ausente é trocada pela mais barata do mesmo slot. Devolve true se o kit em uso mudou.
+function fitLobbyKitToMission() {
+  const lobby = state.lobby;
+  const ids = missionWeaponIds(lobby.mapIndex);
+  const pick = (want, isSecondary) => {
+    if (want === NO_WEAPON || !ids || ids.has(want)) return want;
+    return (
+      DEFAULT_CATALOG.weapons
+        .filter((w) => (w.slot === 0) === isSecondary && ids.has(w.id))
+        .sort((a, b) => a.price - b.price)[0]?.id ?? NO_WEAPON
+    );
+  };
+  const primary = pick(lobby.wantPrimary, false);
+  let secondary = pick(lobby.wantSecondary, true);
+  let tactical = lobby.wantTactical;
+  const over = () => computeLobbyKitCost(primary, secondary, tactical) > 15;
+  if (over()) tactical &= ~TACTICAL_PACK;
+  if (over()) tactical &= ~TACTICAL_ARMOR;
+  if (over()) secondary = NO_WEAPON;
+  const changed = primary !== lobby.primary || secondary !== lobby.secondary || tactical !== lobby.tactical;
+  Object.assign(lobby, { primary, secondary, tactical });
+  return changed;
+}
+
 function mapNameByIndex(idx) {
   return BLACK_MAPS[Number(idx) & 7]?.name || "Veblensk City Streets";
 }
@@ -213,6 +256,9 @@ const state = {
     primary: 7,     // AK-47 (7 SP)
     secondary: 0,   // Glock 19 (0 SP)
     tactical: 0,
+    wantPrimary: 7, // escolha do jogador; a missão pode obrigar a trocar (fitLobbyKitToMission)
+    wantSecondary: 0,
+    wantTactical: 0,
     ready: false,
     matchLaunching: false,
     remotePeers: new Map(), // peerId -> { peerId, name, team, primary, secondary, tactical, ready }
@@ -254,6 +300,7 @@ const engine = {
   lastHelloRetryMs: 0,
   rafId: 0,
   audioTimerId: 0,
+  netTicker: null,
   statusTimerId: 0,
   saveSyncTimerId: 0,
   idbfsMounted: false,
@@ -395,6 +442,8 @@ function setOverlay(name) {
   }
 
   engine.activeOverlay = name;
+  // Antes do boot o palco ocupa a janela inteira (launcher em tela cheia); depois volta ao 16:9.
+  document.body.classList.toggle("pre-boot", !engine.bootStarted);
   const launcher = document.getElementById("overlay-launcher");
   const lobby = document.getElementById("overlay-lobby");
   const options = document.getElementById("overlay-options");
@@ -482,7 +531,6 @@ function updateViewportChrome() {
   document.getElementById("hud-strip")?.classList.toggle("hidden", !(mp && inLvl && engine.activeOverlay === "none"));
   const showTaHud = isTA && engine.bootStarted && inLvl && engine.activeOverlay === "none" && Boolean(st?.ta);
   document.getElementById("ta-hud")?.classList.toggle("hidden", !showTaHud);
-  document.getElementById("ta-radar-wrap")?.classList.toggle("hidden", !showTaHud);
   document.getElementById("ta-killfeed")?.classList.toggle("hidden", !showTaHud);
   if (!showTaHud) {
     document.getElementById("ta-waypoint")?.classList.add("hidden");
@@ -783,6 +831,8 @@ function launchMultiplayerMatch() {
 }
 
 function renderPreMatchLobby() {
+  if (fitLobbyKitToMission()) queueMicrotask(syncLocalLobbyChange);
+  const missionIds = missionWeaponIds(state.lobby.mapIndex);
   const isHost = state.role === "host";
   const roster = currentLobbyRoster();
   const teamA = roster.filter((p) => p.team === 0);
@@ -886,9 +936,9 @@ function renderPreMatchLobby() {
           isTA: true,
           equipped,
           affordable,
-          available: true,
+          available: !missionIds || missionIds.has(w.id),
           onClick: () => {
-            state.lobby.primary = w.id;
+            state.lobby.primary = state.lobby.wantPrimary = w.id;
             syncLocalLobbyChange();
           },
         })
@@ -911,9 +961,9 @@ function renderPreMatchLobby() {
           isTA: true,
           equipped,
           affordable,
-          available: true,
+          available: !missionIds || missionIds.has(w.id),
           onClick: () => {
-            state.lobby.secondary = w.id;
+            state.lobby.secondary = state.lobby.wantSecondary = w.id;
             syncLocalLobbyChange();
           },
         })
@@ -932,6 +982,7 @@ function renderPreMatchLobby() {
         available: true,
         onClick: () => {
           state.lobby.tactical = hasArmor ? (state.lobby.tactical & ~TACTICAL_ARMOR) : (state.lobby.tactical | TACTICAL_ARMOR);
+          state.lobby.wantTactical = state.lobby.tactical;
           syncLocalLobbyChange();
         },
       })
@@ -949,6 +1000,7 @@ function renderPreMatchLobby() {
         available: true,
         onClick: () => {
           state.lobby.tactical = hasPack ? (state.lobby.tactical & ~TACTICAL_PACK) : (state.lobby.tactical | TACTICAL_PACK);
+          state.lobby.wantTactical = state.lobby.tactical;
           syncLocalLobbyChange();
         },
       })
@@ -1142,6 +1194,11 @@ function syncWasmRole(roleName) {
 }
 
 function startSession(preferredRole, fromOptionsModal = false) {
+  // Sem os arquivos do jogo a partida não carrega depois do lobby (caso de quem entra pelo link de um amigo).
+  if (preferredRole !== "offline" && !engine.bootStarted && !ensureVfsBridge().hasCatalog()) {
+    showToast("Antes de entrar, escolha sua cópia do BLACK em “Escolher pasta” ou “Abrir .iso”, no rodapé do dossiê.");
+    return;
+  }
   if (state.transport) {
     state.transport.close();
     state.transport = null;
@@ -1911,7 +1968,22 @@ function pollWasmStatus() {
   } catch {}
 }
 
+// A rede não pode depender de requestAnimationFrame: em aba oculta ele para, enquanto o jogo (pthreads)
+// segue rodando e o par deixa de receber pacotes. Um Worker mantém o ritmo sem a limitação de timers.
+function startNetTicker() {
+  if (engine.netTicker) return;
+  try {
+    const url = URL.createObjectURL(new Blob(["setInterval(() => postMessage(0), 15);"], { type: "text/javascript" }));
+    engine.netTicker = new Worker(url);
+    engine.netTicker.onmessage = pumpOutgoingWasmNet;
+    URL.revokeObjectURL(url);
+  } catch {
+    engine.netTicker = setInterval(pumpOutgoingWasmNet, 15);
+  }
+}
+
 function startEngineTickLoop() {
+  startNetTicker();
   if (!engine.rafId) {
     const tickFrame = () => {
       if (engine.module) {
@@ -1923,7 +1995,6 @@ function startEngineTickLoop() {
           pushKeyMaskToWasm();
         }
         pollBrowserGamepad();
-        pumpOutgoingWasmNet();
         if (engine.pendingDx !== 0 || engine.pendingDy !== 0) {
           engine.module._BlackWebPushMouseState(engine.mouseButtons, engine.pendingDx, engine.pendingDy);
           engine.pendingDx = 0;
@@ -2041,120 +2112,6 @@ function renderTaWaypoint(st, ta) {
       distEl.textContent = `${distM}m`;
     }
   }
-}
-
-function renderTaRadar(st, ta) {
-  const canvas = document.getElementById("ta-radar");
-  if (!canvas || !st?.cam || !st?.inLevel || engine.activeOverlay !== "none") return;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-
-  const w = canvas.width;
-  const h = canvas.height;
-  const cx = w * 0.5;
-  const cy = h * 0.5;
-  const rangeM = 35.0;
-  const scale = (w * 0.45) / rangeM;
-
-  ctx.clearRect(0, 0, w, h);
-
-  // Anéis táticos de alcance (15m / 30m) e cruz central
-  ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
-  ctx.lineWidth = 1;
-  for (const rM of [15, 30]) {
-    ctx.beginPath();
-    ctx.arc(cx, cy, rM * scale, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-  ctx.beginPath();
-  ctx.moveTo(cx, 6);
-  ctx.lineTo(cx, h - 6);
-  ctx.moveTo(6, cy);
-  ctx.lineTo(w - 6, cy);
-  ctx.stroke();
-
-  const cam = st.cam;
-  const fLen = Math.hypot(cam.fx || 0, cam.fz || 1) || 1;
-  const fx = (cam.fx || 0) / fLen;
-  const fz = (cam.fz || 1) / fLen;
-  const rx = fz;
-  const rz = -fx;
-
-  const toRadar = (wx, wz) => {
-    const dx = wx - cam.x;
-    const dz = wz - cam.z;
-    const localR = dx * rx + dz * rz;
-    const localF = dx * fx + dz * fz;
-    let px = cx + localR * scale;
-    let py = cy - localF * scale;
-    const dist = Math.hypot(px - cx, py - cy);
-    const maxR = w * 0.45;
-    if (dist > maxR) {
-      px = cx + ((px - cx) / dist) * maxR;
-      py = cy + ((py - cy) / dist) * maxR;
-    }
-    return { px, py, clamped: dist > maxR };
-  };
-
-  // Norte (N) na borda do radar
-  const nPos = toRadar(cam.x, cam.z + rangeM * 1.1);
-  ctx.fillStyle = "rgba(245, 158, 11, 0.8)";
-  ctx.font = "bold 9px monospace";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText("N", nPos.px, nPos.py);
-
-  // Zona de captura ativa
-  const phase = Number(ta.state || 0);
-  if ((phase === 2 || phase === 4) && Number(ta.zr || 0) > 0.1) {
-    const zp = toRadar(Number(ta.zx || 0), Number(ta.zz || 0));
-    const zrPx = Math.max(6, Math.min(26, Number(ta.zr || 7.5) * scale));
-    const contested = Number(ta.objState || 0) === 2;
-    const inZone = Boolean(ta.inZone);
-    ctx.fillStyle = inZone
-      ? "rgba(16, 185, 129, 0.22)"
-      : contested
-        ? "rgba(239, 68, 68, 0.25)"
-        : "rgba(245, 158, 11, 0.18)";
-    ctx.strokeStyle = inZone ? "#10b981" : contested ? "#ef4444" : "#f59e0b";
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.arc(zp.px, zp.py, zrPx, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    const objLetter = "ABCDEFGH"[Number(ta.currentObj || 0)] || "A";
-    ctx.fillStyle = "#f8fafc";
-    ctx.font = "bold 10px monospace";
-    ctx.fillText(objLetter, zp.px, zp.py + 0.5);
-  }
-
-  // Operadores aliados e adversários próximos
-  const localId = st.localSlot ?? state.localPlayerId;
-  const localTeam = Number(ta.localTeam || 0);
-  if (Array.isArray(st.players)) {
-    for (const p of st.players) {
-      if (!p.alive || p.id === localId) continue;
-      const sameTeam = Number(p.team || 0) === localTeam;
-      const d = Math.hypot((p.x || 0) - cam.x, (p.z || 0) - cam.z);
-      if (!sameTeam && d > 30) continue;
-      const pt = toRadar(Number(p.x || 0), Number(p.z || 0));
-      ctx.fillStyle = sameTeam ? "#38bdf8" : "#ef4444";
-      ctx.beginPath();
-      ctx.arc(pt.px, pt.py, sameTeam ? 3.5 : 3.2, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-
-  // Jogador local (seta branca no centro apontando para frente)
-  ctx.fillStyle = "#f8fafc";
-  ctx.beginPath();
-  ctx.moveTo(cx, cy - 5);
-  ctx.lineTo(cx + 4, cy + 4);
-  ctx.lineTo(cx, cy + 2);
-  ctx.lineTo(cx - 4, cy + 4);
-  ctx.closePath();
-  ctx.fill();
 }
 
 function renderResultsModal(st) {
@@ -2490,7 +2447,6 @@ function renderTerritorialHud(st) {
 
   updateTaDynamicEvents(st, ta);
   renderTaWaypoint(st, ta);
-  renderTaRadar(st, ta);
 }
 
 function updateTelemetryUi() {
@@ -2657,6 +2613,12 @@ function updateScoreboard() {
 
 // ---- Boot & Pipeline de Assets ----
 
+// Estado visual do painel "Arquivos do jogo": checking | ready | missing | loading | error.
+function setAssetState(stateName) {
+  const panel = document.getElementById("asset-panel");
+  if (panel) panel.dataset.state = stateName;
+}
+
 function ensureVfsBridge() {
   if (!engine.vfs) {
     engine.vfs = createBrowserVfsBridge({ onLog: (msg) => logLine("VFS", msg) });
@@ -2704,16 +2666,18 @@ async function initAssetPipeline() {
     }
     if (playSoloBtn) {
       playSoloBtn.disabled = false;
-      playSoloBtn.textContent = "▶ Jogar Campanha";
+      playSoloBtn.textContent = "Jogar campanha";
     }
+    setAssetState("ready");
     updateTelemetryUi();
     return;
   }
 
   if (statusEl) {
-    statusEl.textContent = "Selecione a pasta com os arquivos de BLACK ou um .ISO/.XISO abaixo para jogar.";
+    statusEl.textContent = "Nenhum arquivo encontrado. Escolha a pasta do BLACK ou abra um .iso/.xiso para jogar.";
   }
-  if (playSoloBtn) playSoloBtn.textContent = "▶ Selecionar Pasta de BLACK";
+  if (playSoloBtn) playSoloBtn.textContent = "Escolher pasta do jogo";
+  setAssetState("missing");
   updateTelemetryUi();
 }
 
@@ -2861,6 +2825,7 @@ async function startWasmEngine(targetMode) {
     setOverlay("launcher");
     logLine("ERRO", `Falha ao iniciar motor WASM: ${err.message}`);
     if (statusEl) statusEl.textContent = `Erro no boot WASM: ${err.message}`;
+    setAssetState("error");
   }
 }
 
@@ -2869,6 +2834,7 @@ async function syncOfflineOpfs() {
   const barEl = document.getElementById("asset-progress-bar");
   const btn = document.getElementById("btn-sync-opfs");
   if (btn) btn.disabled = true;
+  setAssetState("loading");
   try {
     const result = await streamAssetsFromRemote("", ({ count, totalFiles, downloadedBytes, totalBytes, percent, currentFile }) => {
       if (barEl) barEl.style.width = `${Math.min(100, percent).toFixed(1)}%`;
@@ -2880,6 +2846,7 @@ async function syncOfflineOpfs() {
     await initAssetPipeline();
   } catch (err) {
     if (statusEl) statusEl.textContent = `Falha no cache offline: ${err.message}`;
+    setAssetState("error");
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -2890,6 +2857,7 @@ async function handlePickedLocalFiles(fileList) {
   const barEl = document.getElementById("asset-progress-bar");
   try {
     const vfs = ensureVfsBridge();
+    setAssetState("loading");
     const prep = await normalizePickedFiles(fileList, (p) => {
       if (barEl && p.totalBytes) barEl.style.width = `${((p.writtenBytes / p.totalBytes) * 100).toFixed(1)}%`;
       if (statusEl) statusEl.textContent = `Lendo arquivo local: ${p.currentFile}`;
@@ -2899,6 +2867,7 @@ async function handlePickedLocalFiles(fileList) {
     await initAssetPipeline();
   } catch (err) {
     if (statusEl) statusEl.textContent = `Arquivo inválido: ${err.message}`;
+    setAssetState("error");
   }
 }
 
@@ -2964,6 +2933,25 @@ function bindEvents() {
     syncEnhancedControlsUi();
     pushEnhancedConfigToWasm();
   });
+
+  // Abas laterais do modal de Opções (Mira / Imagem / Campanha / Online)
+  const optTabs = document.querySelectorAll("[data-opt-tab]");
+  const selectOptionsTab = (key) => {
+    optTabs.forEach((t) => {
+      const on = t.dataset.optTab === key;
+      t.classList.toggle("active", on);
+      t.setAttribute("aria-selected", String(on));
+    });
+    document.querySelectorAll("[data-opt-section]").forEach((sec) => {
+      sec.classList.toggle("hidden", sec.dataset.optSection !== key);
+    });
+  };
+  optTabs.forEach((t) =>
+    t.addEventListener("click", (e) => {
+      e.currentTarget?.blur?.();
+      selectOptionsTab(t.dataset.optTab);
+    })
+  );
 
   document.getElementById("btn-launcher-options")?.addEventListener("click", (e) => {
     e.currentTarget?.blur?.();

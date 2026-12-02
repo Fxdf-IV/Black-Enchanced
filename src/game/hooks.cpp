@@ -629,6 +629,25 @@ void LogStreamErrorContext(const uint8_t* base, const X86Context& ctx, const cha
 }
 }  // namespace
 
+// Abertura sincrona de arquivo (0x000C56D0: EAX = objeto, caminho em +0x38; retorna 0 ou codigo de erro).
+// Se falhar, sub_000C5860 chama o callback que leva a tela de erro de disco (0x0020B6D0). Apenas registra o caminho.
+X86_EXTERN_FUNC(__imp__sub_000C56D0);
+X86_FUNC(sub_000C56D0) {
+    const uint32_t file = ctx.eax;
+    __imp__sub_000C56D0(ctx, base);
+    const uint32_t err = ctx.eax;
+    if (err == 0u || file < 0x10000u) return;
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1) >= 16u) return;
+    char path[261]{};
+    for (uint32_t i = 0; i < 260u; ++i) {
+        const uint8_t ch = black::R8(base, file + 0x38u + i);
+        if (ch == 0u) break;
+        path[i] = (ch >= 0x20u && ch < 0x7Fu) ? static_cast<char>(ch) : '?';
+    }
+    LOGR("DISC-DIAG(0C56D0): falha ao abrir arquivo, erro=%u path='%s'", err, path);
+}
+
 X86_EXTERN_FUNC(__imp__sub_0020A100);
 X86_FUNC(sub_0020A100) {
     LogStreamErrorContext(base, ctx, "20A100");
